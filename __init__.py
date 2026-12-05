@@ -15,6 +15,9 @@ import comfy.utils
 import latent_preview
 import nodes
 
+from .wildcards import AshenWildcard
+from . import speed
+
 
 FIXED_ASPECT_RATIOS = {
     "1:1": (1.0, 1.0),
@@ -260,7 +263,12 @@ def _build_sigma_triplet(
     )
 
 
-def _sample_with_sigmas(model, seed, cfg, sampler_name, scheduler, positive, negative, latent, sigmas, disable_noise):
+def _continuation_seed(seed, offset):
+    # Stochastic samplers restart their RNG on each call; ComfyUI also adds one to CPU sampler seeds.
+    return (seed + offset) % (2**64 - 1)
+
+
+def _sample_with_sigmas(model, seed, cfg, sampler_name, scheduler, positive, negative, latent, sigmas, disable_noise, observer=None):
     latent_image = latent["samples"]
     latent_image = comfy.sample.fix_empty_latent_channels(
         model,
@@ -277,7 +285,12 @@ def _sample_with_sigmas(model, seed, cfg, sampler_name, scheduler, positive, neg
 
     noise_mask = latent.get("noise_mask", None)
     steps = max(1, len(sigmas) - 1)
-    callback = latent_preview.prepare_callback(model, steps)
+    preview_callback = latent_preview.prepare_callback(model, steps)
+    def callback(step, denoised, x, total_steps):
+        if observer is not None:
+            observer(step, denoised, x, total_steps)
+        if preview_callback is not None:
+            preview_callback(step, denoised, x, total_steps)
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     device = getattr(model, "load_device", comfy.model_management.get_torch_device())
 
@@ -327,11 +340,11 @@ def _latent_spatial_downscale(model):
     return getattr(latent_format, "spacial_downscale_ratio", 8)
 
 
-def _target_latent_size(latent, model, final_width, final_height):
-    samples = latent["samples"]
+def _target_latent_size(latent_hw, model, final_width, final_height):
+    latent_height, latent_width = latent_hw
     downscale = _latent_spatial_downscale(model)
-    current_width = samples.shape[-1] * downscale
-    current_height = samples.shape[-2] * downscale
+    current_width = latent_width * downscale
+    current_height = latent_height * downscale
 
     if final_width == 0:
         final_width = max(64, round(current_width * final_height / current_height))
@@ -346,13 +359,21 @@ def _target_latent_size(latent, model, final_width, final_height):
     return target_latent_width, target_latent_height
 
 
-def _will_upscale_latent(latent, model, final_width, final_height):
+def _will_upscale_latent(latent, source_model, target_model, final_width, final_height):
     if final_width == 0 and final_height == 0:
         return False
 
-    target_latent_width, target_latent_height = _target_latent_size(latent, model, final_width, final_height)
     samples = latent["samples"]
-    return target_latent_width != samples.shape[-1] or target_latent_height != samples.shape[-2]
+    height, width = samples.shape[-2:]
+    input_downscale = latent.get("downscale_ratio_spacial")
+    source_downscale = _latent_spatial_downscale(source_model)
+    # Match the spatial conversion in fix_empty_latent_channels before choosing the handoff sigma.
+    if input_downscale is not None and input_downscale != source_downscale and torch.count_nonzero(samples) == 0:
+        ratio = input_downscale / source_downscale
+        height, width = round(height * ratio), round(width * ratio)
+
+    target_size = _target_latent_size((height, width), target_model, final_width, final_height)
+    return target_size != (width, height)
 
 
 def _sesqui_upscale(samples, model, target_width, target_height):
@@ -392,7 +413,7 @@ def _upscale_latent_if_needed(latent, model, final_width, final_height, upscale_
         return latent, False
 
     samples = latent["samples"]
-    target_latent_width, target_latent_height = _target_latent_size(latent, model, final_width, final_height)
+    target_latent_width, target_latent_height = _target_latent_size(samples.shape[-2:], model, final_width, final_height)
 
     if target_latent_width == samples.shape[-1] and target_latent_height == samples.shape[-2]:
         return latent, False
@@ -676,7 +697,7 @@ class KreaTwoStageSampler:
             stage2_scheduler,
             handoff_percent,
         )
-        upscale_requested = _will_upscale_latent(latent_image, stage2_model, final_width, final_height)
+        upscale_requested = _will_upscale_latent(latent_image, stage1_model, stage2_model, final_width, final_height)
         stage1_run_sigmas = stage1_sigmas.clone()
         if upscale_requested:
             stage1_run_sigmas[-1] = 0.0
@@ -705,7 +726,7 @@ class KreaTwoStageSampler:
 
         stage2 = _sample_with_sigmas(
             stage2_model,
-            seed,
+            seed if did_upscale else _continuation_seed(seed, 1),
             stage2_cfg,
             stage2_sampler_name,
             stage2_scheduler,
@@ -717,6 +738,71 @@ class KreaTwoStageSampler:
         )
 
         return (stage2,)
+
+
+class KreaTwoStageSPEEDSampler(KreaTwoStageSampler):
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = super().INPUT_TYPES()
+        inputs["required"].pop("upscale_method")
+        inputs["required"].update({
+            "speed_mode": (["measure", "calibrated"], {"default": "measure", "tooltip": "Measure runs both stages at full resolution. Paste its calibration output below, then select calibrated."}),
+            "resolution_levels": ("INT", {"default": 4, "min": 2, "max": 64, "tooltip": "DCT resolution levels from input size to final size, independent of the model handoff. Short schedules may combine levels."}),
+            "delta": ("FLOAT", {"default": 0.005, "min": 0.0001, "max": 0.5, "step": 0.001}),
+            "calibration": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False, "tooltip": "JSON from measure mode with these models and sampling settings. Re-measure when models, LoRAs or conditioning change."}),
+        })
+        return inputs
+
+    RETURN_TYPES = ("LATENT", "STRING")
+    RETURN_NAMES = ("latent", "calibration")
+
+    def sample(self, stage1_model, stage2_model, positive, negative, latent_image, seed,
+               handoff_percent, stage1_steps, stage1_cfg, stage1_sampler_name, stage1_scheduler,
+               stage2_steps, stage2_cfg, stage2_sampler_name, stage2_scheduler, final_width,
+               final_height, speed_mode="measure", resolution_levels=4, delta=0.005,
+               calibration="", stage2_positive_optional=None, stage2_negative_optional=None):
+        stage2_positive = positive if stage2_positive_optional is None else stage2_positive_optional
+        stage2_negative = negative if stage2_negative_optional is None else stage2_negative_optional
+        if math.isclose(stage2_cfg, 1.0, rel_tol=0.0, abs_tol=1e-6):
+            stage2_negative = _zero_out_conditioning(stage2_negative)
+        stages = []
+        if 0 < handoff_percent < 100:
+            sigmas1, sigmas2, _, _, _ = _build_sigma_pair(
+                stage1_model, stage2_model, stage1_steps, stage2_steps,
+                stage1_sampler_name, stage1_scheduler, stage2_sampler_name, stage2_scheduler, handoff_percent)
+        elif handoff_percent >= 100:
+            sigmas1 = _sigma_schedule(stage1_model, stage1_steps, stage1_sampler_name, stage1_scheduler)
+        else:
+            sigmas2 = _sigma_schedule(stage2_model, stage2_steps, stage2_sampler_name, stage2_scheduler)
+        if handoff_percent > 0:
+            stages.append(dict(model=stage1_model, cfg=stage1_cfg, sampler_name=stage1_sampler_name,
+                               scheduler=stage1_scheduler, positive=positive, negative=negative, sigmas=sigmas1))
+        if handoff_percent < 100:
+            stages.append(dict(model=stage2_model, cfg=stage2_cfg, sampler_name=stage2_sampler_name,
+                               scheduler=stage2_scheduler, positive=stage2_positive, negative=stage2_negative, sigmas=sigmas2))
+        for stage in stages:
+            model = stage["model"]
+            if not isinstance(model.get_model_object("latent_format"), comfy.latent_formats.Wan21):
+                raise ValueError("Krea 2 SPEED requires Wan 2.1 VAE latents.")
+            if not isinstance(model.get_model_object("model_sampling"), comfy.model_sampling.CONST):
+                raise ValueError("Krea 2 SPEED requires flow-matching model sampling.")
+            values = stage["sigmas"].tolist()
+            if not all(0 <= value <= 1 for value in values) or not all(a > b for a, b in zip(values, values[1:])):
+                raise ValueError("Krea 2 SPEED requires strictly descending flow sigmas in [0, 1].")
+        if not 0 < delta < 1 or resolution_levels < 2:
+            raise ValueError("SPEED requires 0 < delta < 1 and at least two resolution levels.")
+        latent = latent_image.copy()
+        latent["samples"] = comfy.sample.fix_empty_latent_channels(
+            stages[0]["model"], latent["samples"], latent.get("downscale_ratio_spacial"), latent.get("downscale_ratio_temporal"))
+        latent.pop("downscale_ratio_spacial", None)
+        latent.pop("downscale_ratio_temporal", None)
+        if final_width == 0 and final_height == 0:
+            target_hw = tuple(latent["samples"].shape[-2:])
+        else:
+            width, height = _target_latent_size(latent["samples"].shape[-2:], stages[-1]["model"], final_width, final_height)
+            target_hw = (height, width)
+        return speed.run(stages, latent, seed, target_hw, resolution_levels, speed_mode,
+                         calibration, delta, _sample_with_sigmas)
 
 
 class KreaThreeStageSampler(KreaTwoStageSampler):
@@ -858,6 +944,7 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
             upscale_requested = _will_upscale_latent(
                 latent_image,
                 stage1_model,
+                stage1_model,
                 final_width,
                 final_height,
             )
@@ -892,7 +979,7 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
             )
             stage3 = _sample_with_sigmas(
                 stage1_model,
-                seed,
+                seed if did_upscale else _continuation_seed(seed, 2),
                 stage1_cfg,
                 stage1_sampler_name,
                 stage1_scheduler,
@@ -940,6 +1027,7 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
         else:
             upscale_requested = _will_upscale_latent(
                 latent_image,
+                stage1_model,
                 stage2_model,
                 final_width,
                 final_height,
@@ -988,7 +1076,7 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
         )
         stage2 = _sample_with_sigmas(
             stage2_model,
-            seed,
+            _continuation_seed(seed, 1) if stage2_disable_noise else seed,
             stage2_cfg,
             stage2_sampler_name,
             stage2_scheduler,
@@ -1000,7 +1088,7 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
         )
         stage3 = _sample_with_sigmas(
             stage1_model,
-            seed,
+            _continuation_seed(seed, 2),
             stage1_cfg,
             stage1_sampler_name,
             stage1_scheduler,
@@ -1014,15 +1102,21 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
 
 
 NODE_CLASS_MAPPINGS = {
+    "AshenWildcard": AshenWildcard,
     "KreaDualResolutionSelector": KreaDualResolutionSelector,
     "Krea2ModelSampling": Krea2ModelSampling,
     "KreaTwoStageSampler": KreaTwoStageSampler,
+    "KreaTwoStageSPEEDSampler": KreaTwoStageSPEEDSampler,
     "KreaThreeStageSampler": KreaThreeStageSampler,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "AshenWildcard": "Ashen Wildcards",
     "KreaDualResolutionSelector": "Krea Dual Resolution Selector",
     "Krea2ModelSampling": "Krea 2 Model Sampling",
     "KreaTwoStageSampler": "Two-Stage Sampler",
+    "KreaTwoStageSPEEDSampler": "Krea 2 Two-Stage SPEED Sampler",
     "KreaThreeStageSampler": "Three-Stage Sampler",
 }
+
+WEB_DIRECTORY = "./web"
