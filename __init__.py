@@ -45,8 +45,12 @@ RANDOM_ASPECT_RATIO_MODES = {
     "Random Constrained": ("1:1", "4:5", "5:4", "2:3", "3:2", "3:4", "4:3"),
 }
 
+ASPECT_RATIOS = {
+    "Auto": None,
+    **dict.fromkeys(RANDOM_ASPECT_RATIO_MODES),
+    **FIXED_ASPECT_RATIOS,
+}
 
-ASPECT_RATIOS = {**dict.fromkeys(RANDOM_ASPECT_RATIO_MODES), **FIXED_ASPECT_RATIOS}
 UPSCALE_METHODS = ["nearest-exact", "bilinear", "area", "bicubic", "bislerp", "sesquilsr_wan21"]
 
 
@@ -72,6 +76,23 @@ def _dimensions_for(aspect_ratio, megapixels, multiple, random_seed=0):
     width = max(multiple, _round_to_multiple(ratio_w * scale, multiple))
     height = max(multiple, _round_to_multiple(ratio_h * scale, multiple))
     return width, height
+
+
+def _closest_aspect_ratio(width, height):
+    if width <= 0 or height <= 0:
+        raise ValueError("Width and height must be positive.")
+
+    target_ratio = width / height
+
+    return min(
+        FIXED_ASPECT_RATIOS,
+        key=lambda name: abs(
+            math.log(target_ratio / (
+                FIXED_ASPECT_RATIOS[name][0] /
+                FIXED_ASPECT_RATIOS[name][1]
+            ))
+        ),
+    )
 
 
 def _krea2_raw_shift(width, height):
@@ -437,10 +458,22 @@ class KreaDualResolutionSelector:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "aspect_ratio": (list(ASPECT_RATIOS.keys()), {"default": "1:1"}),
-                "base_megapixels": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 16.0, "step": 0.1}),
-                "final_megapixels": ("FLOAT", {"default": 2.0, "min": 0.1, "max": 16.0, "step": 0.1}),
-                "multiple": ("INT", {"default": 16, "min": 8, "max": 128, "step": 8}),
+                "aspect_ratio": (
+                    list(ASPECT_RATIOS.keys()),
+                    {"default": "1:1"},
+                ),
+                "base_megapixels": (
+                    "FLOAT",
+                    {"default": 1.0, "min": 0.1, "max": 16.0, "step": 0.1},
+                ),
+                "final_megapixels": (
+                    "FLOAT",
+                    {"default": 2.0, "min": 0.1, "max": 16.0, "step": 0.1},
+                ),
+                "multiple": (
+                    "INT",
+                    {"default": 16, "min": 8, "max": 128, "step": 8},
+                ),
                 "random_seed": (
                     "INT",
                     {
@@ -451,18 +484,68 @@ class KreaDualResolutionSelector:
                         "advanced": True,
                     },
                 ),
-            }
+            },
+            "optional": {
+                "width": ("INT", {"forceInput": True}),
+                "height": ("INT", {"forceInput": True}),
+            },
         }
 
-    RETURN_TYPES = ("INT", "INT", "INT", "INT", "INT")
-    RETURN_NAMES = ("base_width", "base_height", "final_width", "final_height", "seed")
+    RETURN_TYPES = ("INT", "INT", "INT", "INT", "FLOAT", "INT")
+    RETURN_NAMES = (
+        "base_width",
+        "base_height",
+        "final_width",
+        "final_height",
+        "scale_by",
+        "seed",
+    )
     FUNCTION = "execute"
     CATEGORY = "Ashen3"
 
-    def execute(self, aspect_ratio, base_megapixels, final_megapixels, multiple, random_seed=0):
-        base_width, base_height = _dimensions_for(aspect_ratio, base_megapixels, multiple, random_seed)
-        final_width, final_height = _dimensions_for(aspect_ratio, final_megapixels, multiple, random_seed)
-        return (base_width, base_height, final_width, final_height, random_seed)
+    def execute(
+        self,
+        aspect_ratio,
+        base_megapixels,
+        final_megapixels,
+        multiple,
+        random_seed=0,
+        width=None,
+        height=None,
+    ):
+        if aspect_ratio == "Auto":
+            if width is None or height is None:
+                raise ValueError(
+                    "Auto aspect ratio requires width and height inputs."
+                )
+
+            aspect_ratio = _closest_aspect_ratio(width, height)
+
+        aspect_ratio = _resolve_aspect_ratio(
+            aspect_ratio, random_seed
+        )
+
+        base_width, base_height = _dimensions_for(
+            aspect_ratio, base_megapixels, multiple
+        )
+
+        final_width, final_height = _dimensions_for(
+            aspect_ratio, final_megapixels, multiple
+        )
+
+        scale_by = math.sqrt(
+            (final_width * final_height) /
+            (base_width * base_height)
+        )
+
+        return (
+            base_width,
+            base_height,
+            final_width,
+            final_height,
+            scale_by,
+            random_seed,
+        )
 
 
 class Krea2ModelSampling:
@@ -1100,6 +1183,46 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
         )
         return (stage3,)
 
+class SesquiLatentUpscaleWan21:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "latent": ("LATENT",),
+                "width": (
+                    "INT",
+                    {"default": 1536, "min": 16, "max": 16384, "step": 16},
+                ),
+                "height": (
+                    "INT",
+                    {"default": 1536, "min": 16, "max": 16384, "step": 16},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    FUNCTION = "execute"
+    CATEGORY = "Ashen3"
+
+    def execute(self, model, latent, width, height):
+        samples = latent["samples"]
+
+        # Convert image dimensions to latent dimensions.
+        target_width = width // 8
+        target_height = height // 8
+
+        result = latent.copy()
+
+        result["samples"] = _sesqui_upscale(
+            samples,
+            model,
+            target_width,
+            target_height,
+        )
+
+        return (result,)
 
 NODE_CLASS_MAPPINGS = {
     "AshenWildcard": AshenWildcard,
@@ -1108,6 +1231,7 @@ NODE_CLASS_MAPPINGS = {
     "KreaTwoStageSampler": KreaTwoStageSampler,
     "KreaTwoStageSPEEDSampler": KreaTwoStageSPEEDSampler,
     "KreaThreeStageSampler": KreaThreeStageSampler,
+    "SesquiLatentUpscaleWan21": SesquiLatentUpscaleWan21,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1117,6 +1241,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "KreaTwoStageSampler": "Two-Stage Sampler",
     "KreaTwoStageSPEEDSampler": "Krea 2 Two-Stage SPEED Sampler",
     "KreaThreeStageSampler": "Three-Stage Sampler",
+    "SesquiLatentUpscaleWan21": "Sesqui Latent Upscale (Wan 2.1)",
 }
 
 WEB_DIRECTORY = "./web"
