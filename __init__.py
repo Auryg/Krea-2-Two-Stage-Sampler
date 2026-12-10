@@ -1183,6 +1183,46 @@ class KreaThreeStageSampler(KreaTwoStageSampler):
         )
         return (stage3,)
 
+class SesquiLatentUpscaleWan21:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "latent": ("LATENT",),
+                "width": (
+                    "INT",
+                    {"default": 1536, "min": 16, "max": 16384, "step": 16},
+                ),
+                "height": (
+                    "INT",
+                    {"default": 1536, "min": 16, "max": 16384, "step": 16},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    FUNCTION = "execute"
+    CATEGORY = "Ashen3"
+
+    def execute(self, model, latent, width, height):
+        samples = latent["samples"]
+
+        # Convert image dimensions to latent dimensions.
+        target_width = width // 8
+        target_height = height // 8
+
+        result = latent.copy()
+
+        result["samples"] = _sesqui_upscale(
+            samples,
+            model,
+            target_width,
+            target_height,
+        )
+
+        return (result,)
 
 NODE_CLASS_MAPPINGS = {
     "AshenWildcard": AshenWildcard,
@@ -1191,6 +1231,7 @@ NODE_CLASS_MAPPINGS = {
     "KreaTwoStageSampler": KreaTwoStageSampler,
     "KreaTwoStageSPEEDSampler": KreaTwoStageSPEEDSampler,
     "KreaThreeStageSampler": KreaThreeStageSampler,
+    "SesquiLatentUpscaleWan21": SesquiLatentUpscaleWan21,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1200,6 +1241,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "KreaTwoStageSampler": "Two-Stage Sampler",
     "KreaTwoStageSPEEDSampler": "Krea 2 Two-Stage SPEED Sampler",
     "KreaThreeStageSampler": "Three-Stage Sampler",
+    "SesquiLatentUpscaleWan21": "Sesqui Latent Upscale (Wan 2.1)",
 }
 
 WEB_DIRECTORY = "./web"
